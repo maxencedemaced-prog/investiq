@@ -19,7 +19,7 @@ import { createClient } from '@supabase/supabase-js';
 import { reelConfig, reelVoices, writeReelScript, voiceOver, dispatchRender, dispatchWorkflow, cancelWorkflowRuns, ttsSettings, calmVoice } from './_reel.js';
 import { TUTOS } from './_tuto.js';
 import { DOSSIERS, duoScript } from './_dossier.js';
-import { DUO_SYSTEM, DUO_SUBJECTS, DUO_DONE, duoPrompt, pickDuoSubjects, pickDecodeSubjects, cleanDuoScript, duoToolFor, DECODE_SYSTEM, decodePrompt, cleanDecodeScript } from './_duo.js';
+import { DUO_SYSTEM, DUO_SUBJECTS, DUO_DONE, duoPrompt, pickDuoSubjects, pickDecodeSubjects, cleanDuoScript, duoToolFor, DECODE_SYSTEM, decodePrompt, cleanDecodeScript, pickNewDecodeIdeas, NEW_DOSSIER_SYSTEM, newDossierPrompt, cleanNewDossier, VERIFY_SYSTEM, verifyPrompt } from './_duo.js';
 
 // Voix des tutoriels : celles du Studio + voix à tester ajoutées par leur identifiant ElevenLabs
 const TUTO_EXTRA_VOICES = ['bts16wA7hWMfnlEIHuRo', 'HuLbOdhRlvQQN8oPP0AJ'];
@@ -676,6 +676,7 @@ async function dossierReel(d, { voice, pair = 0, music, topic }) {
   if (error) throw error;
   const segments = await voiceOver({ beats, voices: [voice], sb, id: post.id, speed: d.speed || 1.05 });
   const script = { v: 1, style: d.style || 'dossier', dossier: { num: d.num, title: d.dossierTitle || title, chapters: d.chapters }, duo, duo_topic: topic, voice: voice.name, beats, segments, created_at: new Date().toISOString() };
+  if (d.newDossier) script.new_dossier = d.newDossier;   // dossier écrit par l'IA (avec ses calculs vérifiés), gardé pour relecture
   // Musique de fond : 'none' = sans musique, un nom de fichier = ce morceau, sinon au hasard
   if (music === 'none') script.music = false;
   else if (typeof music === 'string' && /^[\w.-]+\.mp3$/.test(music)) script.music_file = music;
@@ -1112,8 +1113,11 @@ export default async function handler(req, res) {
       const usedTitles = [...new Set([...DUO_DONE, ...usedKeys].map(k => (DUO_SUBJECTS.find(s => s.key === k) || {}).title || k)
         .concat((done || []).map(r => String(r.title || '').split('·').pop().trim()).filter(Boolean)))];
       // mode 'decode' = « Duo décodé » : un Dossier décodé repris en Duo (chiffres du dossier), sinon sujets du quotidien
+      // Plus assez de Dossiers décodés libres : l'IA en écrit de nouveaux (sujets jamais traités, chiffres revérifiés)
       const subjects = b.mode === 'decode' ? pickDecodeSubjects(DOSSIERS, n, usedKeys) : pickDuoSubjects(n, usedKeys);
-      if (!subjects.length) return res.status(400).json({ error: 'Tous les Dossiers décodés ont déjà leur version Duo.' });
+      if (b.mode === 'decode' && subjects.length < n) subjects.push(...pickNewDecodeIdeas(n - subjects.length, usedKeys));
+      const takenTitles = [...new Set(Object.values(DOSSIERS).map(x => x.title).concat(usedTitles))];
+      const examples = ['interets-composes', 'livret', 'krach'].map(k => { const { caption, hashtags, ...x } = DOSSIERS[k]; return x; });
       const first = await duoCount();
       const made = await Promise.allSettled(subjects.map(async (s, i) => {
         // Musique créée en même temps que le scénario ; si elle échoue, le rendu prend une musique de la bibliothèque
@@ -1123,14 +1127,23 @@ export default async function handler(req, res) {
           .catch(e => { console.warn('[duo] musique, 2e essai :', e.message); return wait(8000).then(() => createMusic(style, 50, 'duo-' + s.key)); })
           .catch(e => { console.warn('[duo] musique :', e.message); return undefined; });
         // Scénario refusé par le contrôle (prénoms manquants, trop court…) : une 2e tentative
-        let d;
+        let d, dossier = null;
         for (let attempt = 0; !d; attempt++) {
           try {
             if (b.mode === 'decode') {
+              // Nouveau dossier écrit par l'IA, puis 2e lecture qui refait les calculs (gardé d'une tentative à l'autre une fois validé)
+              if (s.fresh && !dossier) {
+                const [rawD] = await askClaude(newDossierPrompt(s, takenTitles, examples), NEW_DOSSIER_SYSTEM, MODEL, { effort: 'high', maxTokens: 16000 });
+                const nd = cleanNewDossier(rawD);
+                const [v] = await askClaude(verifyPrompt(nd), VERIFY_SYSTEM, MODEL, { effort: 'high', maxTokens: 12000 });
+                if (!v || v.ok !== true) throw new Error('Chiffres du nouveau dossier refusés à la vérification' + (v && Array.isArray(v.erreurs) && v.erreurs[0] ? ' : ' + String(v.erreurs[0]).slice(0, 160) : ''));
+                dossier = nd;
+              }
               // « Duo décodé » : le dossier réécrit avec {A} et {B}, rendu avec le décor d'enquête (Dossier.jsx)
-              const dossier = DOSSIERS[s.key.replace(/^decode-/, '')];
-              const [raw] = await askClaude(decodePrompt(s.key, dossier, duoToolFor(s.key)), DECODE_SYSTEM, MODEL, { effort: 'medium', maxTokens: 16000 });
-              d = cleanDecodeScript(raw, dossier);
+              const src = dossier || DOSSIERS[s.key.replace(/^decode-/, '')];
+              const [raw] = await askClaude(decodePrompt(s.key, src, duoToolFor(s.key)), DECODE_SYSTEM, MODEL, { effort: 'medium', maxTokens: 16000 });
+              d = cleanDecodeScript(raw, src);
+              if (dossier) d.newDossier = dossier;
             } else { const [raw] = await askClaude(duoPrompt(s, usedTitles), DUO_SYSTEM); d = { ...cleanDuoScript(raw), num: 'IA' }; }
           }
           catch (e) { if (attempt) throw e; }
