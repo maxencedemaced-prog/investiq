@@ -179,6 +179,93 @@ export function decodePrompt(id, dossier, tool) {
     (tool ? `Phrase d'appel de fin : « ${tool.cta} ».` : '');
 }
 
+// ── Nouveaux Dossiers décodés écrits par l'IA ──
+// Quand tous les Dossiers décodés existants ont leur version Duo, l'IA écrit un dossier neuf (même format que api/_dossier.js)
+// sur un sujet jamais traité, une 2e lecture IA refait tous les calculs, puis le dossier suit le chemin « Duo décodé » habituel.
+export const DECODE_IDEAS = [
+  { key: 'diversification', brief: 'la diversification : ne pas mettre tous ses œufs dans le même panier (une seule action contre un panier large)' },
+  { key: 'horizon', brief: 'l’horizon de placement : l’argent utile dans 2 ans ne se place pas comme celui utile dans 20 ans' },
+  { key: 'dette-chere', brief: 'rembourser une dette chère (crédit renouvelable) avant d’investir : un taux d’intérêt payé contre un rendement espéré' },
+  { key: 'credit-conso', brief: 'le vrai coût d’un crédit à la consommation : le prix affiché contre le prix payé au total' },
+  { key: 'objectif-chiffre', brief: 'se fixer un objectif chiffré : combien mettre par mois pour atteindre une somme dans X ans' },
+  { key: 'rendement-risque', brief: 'rendement et risque vont ensemble : méfie-toi des promesses de gros gains sans risque (arnaques)' },
+  { key: 'petites-depenses', brief: 'les petites dépenses quotidiennes qui deviennent une grosse somme sur plusieurs années' },
+  { key: 'abonnements', brief: 'les abonnements oubliés : ce qu’ils coûtent en un an et en dix ans' },
+  { key: 'frais-bancaires', brief: 'les frais bancaires et commissions qui s’accumulent sans qu’on les voie' },
+  { key: 'augmentation', brief: 'une augmentation de salaire : en épargner une partie au lieu de tout dépenser' },
+  { key: 'se-payer-en-premier', brief: 'se payer en premier : épargner dès que le salaire tombe plutôt qu’à la fin du mois' },
+  { key: 'volatilite', brief: 'la volatilité : les hauts et les bas d’un placement sur 1 an contre sur 20 ans' },
+  { key: 'versement-unique', brief: 'investir une grosse somme d’un coup ou petit à petit : avantages et limites des deux' },
+  { key: 'paiement-4-fois', brief: 'le paiement en plusieurs fois : pratique, mais facile de cumuler les échéances' },
+  { key: 'fonds-urgence-dette', brief: 'une dépense imprévue sans réserve : payer comptant contre emprunter, ce que ça change' },
+];
+export function pickNewDecodeIdeas(n, usedKeys) {
+  const free = DECODE_IDEAS.filter(x => !usedKeys.includes('decode-ia-' + x.key));
+  for (let i = free.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [free[i], free[j]] = [free[j], free[i]]; }
+  const out = free.slice(0, n).map(x => ({ key: 'decode-ia-' + x.key, fresh: true, brief: x.brief }));
+  while (out.length < n) out.push({ key: 'decode-ia-libre-' + Date.now().toString(36) + out.length, fresh: true, brief: '' });
+  return out;
+}
+
+const NEW_DOSSIER_VISUALS = ['title', 'compare', 'result', 'rule', 'leak', 'shrink', 'curve', 'snowball'];
+export const NEW_DOSSIER_SYSTEM = `Tu écris les Reels « Dossier décodé » de Kapitaro, une app française qui aide les débutants à comprendre leur argent.
+Un dossier est une courte enquête vidéo (≈ 30 à 40 s) : 3 chapitres, un compteur en haut (hud), des mots-clés en très gros, une voix off.
+
+RÈGLES ABSOLUES (réglementation AMF) : éducatif uniquement, jamais de conseil personnalisé, jamais de produit, fonds, banque, action ou crypto précis,
+jamais de promesse de gain. Tout rendement, taux ou prix est un EXEMPLE hypothétique, dit comme tel. Si le sujet touche à un placement, une scène rappelle que rien n'est garanti.
+Aucun taux légal, plafond, fiscalité ou chiffre officiel en vigueur (ils changent) : uniquement des exemples simples.
+
+CHIFFRES : peu de chiffres, ronds et faciles à vérifier. Chaque nombre affiché doit être exact au regard de l'hypothèse donnée.
+Intérêts composés : capitalisation mensuelle (taux annuel ÷ 12). Arrondis à l'euro. Écris tes calculs dans "verif".
+
+FORMAT (JSON, comme les exemples fournis) :
+{ "title": "≤ 24 car. MAJUSCULES", "chapters": [3 titres courts MAJUSCULES], "caption": "accroche (1 à 2 phrases) + 📁, puis \\n\\n une phrase d'hypothèses et de risques, puis \\n\\n une phrase d'appel finissant par kapitaro.fr",
+  "hashtags": "6 à 8 hashtags dont #kapitaro", "verif": "tous les calculs, détaillés", "beats": [ 4 à 6 scènes puis la scène de fin ] }
+Scène : { "chapter": 0|1|2 (croissant), "visual": un de ${NEW_DOSSIER_VISUALS.join(', ')}, "hud": "≤ 10 car.", "hudLabel": "≤ 26 car. MAJUSCULES", "hudColor": "green" (optionnel),
+  "kw": [ 2 à 4 × ["MOT-CLÉ ≤ 18 car.", "mot présent tel quel dans say"] ], "say": "1 à 3 phrases, nombres écrits EN LETTRES" } + les réglages du visuel, comme dans les exemples :
+- result : left, leftSub, right, rightSub, leftValue, rightValue (nombres entiers, en euros).
+- compare : left, leftSub, right, rightSub (textes).
+- rule : rows (lignes de [texte, couleur g|w|red|dim, taille optionnelle]) et caption, ou rate et years.
+- shrink : shrinkFrom, shrinkTo, shrinkYears. leak : leakLabel, leakSub (optionnels). title, curve, snowball : rien de plus.
+La 1re scène est un "title" (l'accroche). Au moins un visuel chiffré (result, rule ou shrink).
+Scène de fin (dernière) : { "chapter": 2, "visual": "end", "hud": "DÉCODÉ", "hudLabel": "DOSSIER CLOS", "hudColor": "green", "cta": "Action courte · kapitaro.fr", "note": "Exemple pédagogique : hypothèses (1 phrase).", "say": "1 phrase de conclusion, puis la phrase d'appel (écris « Kapitaro », jamais « kapitaro.fr »)." }
+Pas de prénoms ni de personnages (ils sont ajoutés ensuite). Réponds uniquement par un tableau JSON contenant UN objet : [ { … } ].`;
+
+export function newDossierPrompt(idea, takenTitles, examples) {
+  const tools = Object.values(DUO_TOOLS).map(t => '« ' + t.cta + ' »').join(' ; ');
+  return `Écris un NOUVEAU Dossier décodé sur ce sujet : ${idea.brief || 'un sujet d’argent du quotidien ou d’épargne que tu choisis, utile aux débutants'}.\n` +
+    `Sujets déjà traités, à ne surtout pas refaire : ${takenTitles.join(' | ') || 'aucun'}.\n` +
+    `Phrases d'appel possibles (choisis celle qui colle vraiment au sujet, sinon « Fais ton plan gratuitement sur kapitaro.fr ») : ${tools}.\n` +
+    `Exemples de dossiers existants (même format, même ton) :\n${examples.map(e => JSON.stringify(e)).join('\n')}`;
+}
+
+export function cleanNewDossier(raw) {
+  if (!raw || !Array.isArray(raw.beats)) throw new Error('Nouveau dossier illisible');
+  const title = txt(raw.title, 30).toUpperCase(), chapters = (Array.isArray(raw.chapters) ? raw.chapters : []).slice(0, 3).map(c => txt(c, 20).toUpperCase());
+  if (!title || chapters.length !== 3 || chapters.some(c => !c)) throw new Error('Nouveau dossier sans titre ou chapitres');
+  const caption = txt(raw.caption, 1200), verif = txt(raw.verif, 3000);
+  if (!/kapitaro\.fr/i.test(caption) || !verif) throw new Error('Nouveau dossier sans légende ou calculs');
+  const scenes = raw.beats.filter(b => b && NEW_DOSSIER_VISUALS.includes(b.visual) && typeof b.say === 'string' && b.say.trim()).slice(0, 7);
+  const end = raw.beats.find(b => b && b.visual === 'end');
+  if (scenes.length < 4 || scenes[0].visual !== 'title' || !end || !txt(end.cta, 60)) throw new Error('Nouveau dossier incomplet');
+  if (!scenes.some(b => ['result', 'rule', 'shrink'].includes(b.visual))) throw new Error('Nouveau dossier sans chiffre');
+  const keep = ['chapter', 'visual', 'hud', 'hudLabel', 'hudColor', 'kw', 'say', 'left', 'leftSub', 'right', 'rightSub', 'leftValue', 'rightValue', 'rows', 'caption', 'rate', 'years', 'shrinkFrom', 'shrinkTo', 'shrinkYears', 'leakLabel', 'leakSub'];
+  const pick = b => Object.fromEntries(keep.filter(k => b[k] !== undefined).map(k => [k, b[k]]));
+  const beats = scenes.map(pick);
+  for (const b of beats) for (const k of ['leftValue', 'rightValue', 'shrinkFrom', 'shrinkTo', 'shrinkYears']) if (b[k] !== undefined && !Number.isFinite(+b[k])) throw new Error('Nouveau dossier : réglage chiffré invalide');
+  beats.push({ chapter: 2, visual: 'end', hud: 'DÉCODÉ', hudLabel: 'DOSSIER CLOS', hudColor: 'green', cta: txt(end.cta, 60), note: txt(end.note, 200), say: txt(end.say, 320).replace(/kapitaro\.fr/gi, 'Kapitaro') });
+  const hashtags = /#kapitaro\b/i.test(String(raw.hashtags || '')) ? txt(raw.hashtags, 200) : (txt(raw.hashtags, 180) + ' #kapitaro').trim();
+  return { num: 'IA', title, chapters, caption, hashtags, verif, beats };
+}
+
+// 2e lecture : une IA refait tous les calculs du nouveau dossier avant qu'il serve
+export const VERIFY_SYSTEM = `Tu es vérificateur des chiffres de vidéos pédagogiques sur l'argent (France). Tu refais chaque calcul toi-même, pas à pas.
+Tu vérifies : chaque nombre affiché (hud, leftValue, rightValue, rows, kw, shrinkFrom/To) et chaque nombre dit en lettres dans "say" est exact au regard des hypothèses ;
+les hypothèses sont présentées comme des exemples ; aucune promesse de gain, aucun produit précis, aucun taux légal ou fiscal présenté comme en vigueur.
+Tolérance : arrondis raisonnables (« environ », ≈) acceptés jusqu'à 1 %. Intérêts composés : capitalisation mensuelle (taux annuel ÷ 12) sauf mention contraire.
+Réponds uniquement par [ { "ok": true|false, "erreurs": ["…"] } ].`;
+export const verifyPrompt = d => `Dossier à vérifier :\n${JSON.stringify(d)}`;
+
 // Contrôle du scénario « Duo décodé » : visuels connus, chiffres tous présents dans le dossier d'origine, {A}/{B} dans la voix.
 const DECODE_VISUALS = ['duo', 'solo', 'result', 'rule', 'leak', 'shrink', 'dca', 'compare', 'curve', 'snowball', 'title'];
 export function cleanDecodeScript(raw, dossier) {
