@@ -29,6 +29,21 @@ async function patchScript(patch) {
   const { error } = await sb.from('social_posts').update({ video_script: { ...(data?.video_script || {}), ...patch } }).eq('id', ID);
   if (error) throw error;
 }
+// Publication automatique (sans validation) : un Reel terminé passe de « À valider » à « Programmé », à son créneau prévu
+// (ou dans 15 min si ce créneau est déjà passé). Désactivable depuis la table app_tokens : reels_auto = '0'.
+async function autoSchedule() {
+  try {
+    const { data: off } = await sb.from('app_tokens').select('value').eq('name', 'reels_auto').maybeSingle();
+    if (off?.value === '0') return;
+    const { data: p } = await sb.from('social_posts').select('status, format, scheduled_at, video_url, video_script').eq('id', ID).single();
+    if (!p || p.status !== 'draft' || p.format === 'story' || !p.video_url) return;
+    const soon = Date.now() + 15 * 60000;
+    const at = p.scheduled_at && Date.parse(p.scheduled_at) > soon ? p.scheduled_at : new Date(soon).toISOString();
+    const { error } = await sb.from('social_posts').update({ status: 'approved', scheduled_at: at, video_script: { ...(p.video_script || {}), review: 'auto' } }).eq('id', ID).eq('status', 'draft');
+    if (error) throw error;
+    console.log('Programmé automatiquement pour', at);
+  } catch (e) { console.warn('Programmation auto :', e.message); }
+}
 
 // Voix gratuite de secours (tant qu'ElevenLabs n'est pas branché) : une phrase par scène, minutage des mots fourni par Microsoft
 async function edgeVoice(beats, voices) {
@@ -236,6 +251,7 @@ async function slideshowJob(script) {
   }).eq('id', ID);
   if (error) throw error;
   await pruneOld([file.split('/').pop()], /^(reel|pub|slideshow)-\d+\.mp4$/);
+  await autoSchedule();
   console.log('Diaporama prêt :', url);
 }
 
@@ -307,6 +323,7 @@ async function pubJob(script) {
   }).eq('id', ID);
   if (error) throw error;
   await pruneOld([`pub-${stamp}.mp4`, `cover-${stamp}.jpg`]);
+  await autoSchedule();
   console.log('Pub prête :', url);
 }
 
@@ -370,6 +387,7 @@ async function main() {
   }).eq('id', ID);
   if (e2) throw e2;
   await pruneOld([file.split('/').pop(), coverUrl ? coverUrl.split('/').pop() : '']);
+  await autoSchedule();
   console.log('Vidéo prête :', pub.publicUrl, (buf.length / 1e6).toFixed(1) + ' Mo');
 }
 
