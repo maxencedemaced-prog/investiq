@@ -177,15 +177,27 @@ function nextSaturday() {
 // le bilan des marchés le samedi matin (préparé le vendredi soir avec les vrais chiffres).
 const WEEK_PLAN = [
   { dow: 1, h: 18, m: 30, kind: 'agenda', reel: 'motion' },
-  { dow: 2, h: 18, m: 30, kind: 'pedago', reel: 'real' },
   { dow: 3, h: 12, m: 30, kind: 'pedago', formats: ['checklist', 'erreurs'] },
   { dow: 3, h: 18, m: 30, kind: 'pedago', reel: 'motion', formats: ['chiffre', 'versus'] },
-  { dow: 4, h: 18, m: 30, kind: 'pedago', reel: 'real' },
   { dow: 5, h: 18, m: 30, kind: 'pedago', reel: 'motion' },
   { dow: 6, h: 11, m: 30, kind: 'recap' },
-  { dow: 6, h: 18, m: 30, kind: 'pedago', reel: 'real', angle: 'le bon réflexe du week-end' },
   { dow: 0, h: 18, m: 30, kind: 'pedago', reel: 'real', angle: 'les projets de vie et la sérénité (épargner pour un projet, se sentir serein avec son argent)' },
 ];
+// Les autres jours (mardi, jeudi, samedi) : un « Duo décodé » à 18 h 30, créé par le passage « cron=duo » du dimanche
+// → un seul Reel par jour au total.
+const DUO_DAYS = [2, 4, 6];
+async function duoWeek() {
+  const t = parisParts(Date.now()), base = Date.UTC(t.y, t.m - 1, t.d), dow = new Date(base).getUTCDay();
+  const toMonday = ((8 - dow) % 7) || 7;
+  const slots = DUO_DAYS.map(d => { const dt = new Date(base + (toMonday + (d + 6) % 7) * 86400000); return parisISO(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate(), 18, 30); });
+  const times = slots.map(Date.parse);
+  const { data: taken } = await sb.from('social_posts').select('scheduled_at').neq('status', 'rejected').neq('format', 'story')
+    .gte('scheduled_at', new Date(Math.min(...times) - 3600000).toISOString()).lte('scheduled_at', new Date(Math.max(...times) + 3600000).toISOString());
+  const free = slots.filter(s => !(taken || []).some(p => Math.abs(Date.parse(p.scheduled_at) - Date.parse(s)) < 45 * 60000));
+  if (!free.length) return { duo: 0, skipped: 'créneaux déjà pris' };
+  const r = await duoBatch({ mode: 'decode', count: free.length }, free);
+  return { duo: r.posts.length, errors: r.errors };
+}
 // Vidéo prévue : créée automatiquement par le passage « cron=reels » (duo de voix en style animé, voix principale en style réel)
 const plannedVideo = style => ({ status: 'planned', style, voice_pick: style === 'motion' ? 'duo' : '0', planned_at: new Date().toISOString() });
 
@@ -662,6 +674,67 @@ async function nextReelSlots(n, ignoreIds = []) {
   while (out.length < n) out.push(new Date(from + (31 + out.length) * 86400000).toISOString());
   return out;
 }
+// Reels « Duo » / « Duo décodé » : scénarios (IA), voix, musique, puis rendu ; slots = créneaux imposés (planning auto)
+async function duoBatch(b, slots) {
+    const voices = await tutoVoices();
+    if (!voices.length) throw new Error('Voix ElevenLabs indisponible : vérifie la clé ElevenLabs dans Vercel.');
+    const voice = voices.find(v => /vautrin|david/i.test(v.name)) || voices[0];
+    const n = Math.max(1, Math.min(3, parseInt(b.count, 10) || 3));
+    // Sujets déjà traités = Reels Duo non rejetés (un sujet rejeté, raté par exemple, peut être refait)
+    // (les « Duo décodé » ont le style 'dossier' : on repère tous les Duo par leur sujet)
+    const { data: done } = await sb.from('social_posts').select('title, video_script->duo_topic').or('video_script->>style.eq.duo,video_script->>duo_topic.like.decode-*').neq('status', 'rejected');
+    const usedKeys = (done || []).map(r => r.duo_topic).filter(Boolean);
+    const usedTitles = [...new Set([...DUO_DONE, ...usedKeys].map(k => (DUO_SUBJECTS.find(s => s.key === k) || {}).title || k)
+      .concat((done || []).map(r => String(r.title || '').split('·').pop().trim()).filter(Boolean)))];
+    // mode 'decode' = « Duo décodé » : un Dossier décodé repris en Duo (chiffres du dossier), sinon sujets du quotidien
+    // Plus assez de Dossiers décodés libres : l'IA en écrit de nouveaux (sujets jamais traités, chiffres revérifiés)
+    const subjects = b.mode === 'decode' ? pickDecodeSubjects(DOSSIERS, n, usedKeys) : pickDuoSubjects(n, usedKeys);
+    if (b.mode === 'decode' && subjects.length < n) subjects.push(...pickNewDecodeIdeas(n - subjects.length, usedKeys));
+    const takenTitles = [...new Set(Object.values(DOSSIERS).map(x => x.title).concat(usedTitles))];
+    const examples = ['interets-composes', 'livret', 'krach'].map(k => { const { caption, hashtags, ...x } = DOSSIERS[k]; return x; });
+    const first = await duoCount();
+    const made = await Promise.allSettled(subjects.map(async (s, i) => {
+      // Musique créée en même temps que le scénario ; si elle échoue, le rendu prend une musique de la bibliothèque
+      // Créations décalées (ElevenLabs limite les musiques simultanées), et une 2e tentative en cas de refus
+      const style = DUO_MUSIC[Math.floor(Math.random() * DUO_MUSIC.length)], wait = ms => new Promise(r => setTimeout(r, ms));
+      const music = wait(i * 6000).then(() => createMusic(style, 50, 'duo-' + s.key))
+        .catch(e => { console.warn('[duo] musique, 2e essai :', e.message); return wait(8000).then(() => createMusic(style, 50, 'duo-' + s.key)); })
+        .catch(e => { console.warn('[duo] musique :', e.message); return undefined; });
+      // Scénario refusé par le contrôle (prénoms manquants, trop court…) : une 2e tentative
+      let d, dossier = null;
+      for (let attempt = 0; !d; attempt++) {
+        try {
+          if (b.mode === 'decode') {
+            // Nouveau dossier écrit par l'IA, puis 2e lecture qui refait les calculs (gardé d'une tentative à l'autre une fois validé)
+            if (s.fresh && !dossier) {
+              const [rawD] = await askClaude(newDossierPrompt(s, takenTitles, examples), NEW_DOSSIER_SYSTEM, MODEL, { effort: 'high', maxTokens: 16000 });
+              const nd = cleanNewDossier(rawD);
+              const [v] = await askClaude(verifyPrompt(nd), VERIFY_SYSTEM, MODEL, { effort: 'high', maxTokens: 12000 });
+              if (!v || v.ok !== true) throw new Error('Chiffres du nouveau dossier refusés à la vérification' + (v && Array.isArray(v.erreurs) && v.erreurs[0] ? ' : ' + String(v.erreurs[0]).slice(0, 160) : ''));
+              dossier = nd;
+            }
+            // « Duo décodé » : le dossier réécrit avec {A} et {B}, rendu avec le décor d'enquête (Dossier.jsx)
+            const src = dossier || DOSSIERS[s.key.replace(/^decode-/, '')];
+            const [raw] = await askClaude(decodePrompt(s.key, src, duoToolFor(s.key)), DECODE_SYSTEM, MODEL, { effort: 'medium', maxTokens: 16000 });
+            d = cleanDecodeScript(raw, src);
+            if (dossier) d.newDossier = dossier;
+          } else { const [raw] = await askClaude(duoPrompt(s, usedTitles), DUO_SYSTEM); d = { ...cleanDuoScript(raw), num: 'IA' }; }
+        }
+        catch (e) { if (attempt) throw e; }
+      }
+      return dossierReel(d, { voice, pair: first + i, topic: s.key, music: await music });
+    }));
+    const posts = made.filter(r => r.status === 'fulfilled').map(r => r.value);
+    // Chaque Reel a son propre créneau (sinon ils se suivent à une minute d'écart, 24 h après leur création)
+    const when = Array.isArray(slots) && slots.length >= posts.length ? slots : await nextReelSlots(posts.length, posts.map(x => x.id));
+    for (let i = 0; i < posts.length; i++) {
+      const { error: se } = await sb.from('social_posts').update({ scheduled_at: when[i] }).eq('id', posts[i].id);
+      if (!se) posts[i].scheduled_at = when[i];
+    }
+    const errors = made.filter(r => r.status === 'rejected').map(r => r.reason && r.reason.message || String(r.reason));
+    return { posts, errors };
+}
+
 // Reel à partir d'un scénario écrit (dossier à la main ou duo de l'IA) : brouillon, voix, puis rendu sur GitHub Actions
 async function dossierReel(d, { voice, pair = 0, music, topic }) {
   let duo = null, title = d.title, caption = d.caption, beats = d.beats.map(x => ({ ...x }));
@@ -733,10 +806,11 @@ export default async function handler(req, res) {
 
   try {
     // Tâches automatiques (cron Vercel) : lot du dimanche (agenda + pédagogie), bilan des marchés du vendredi soir
-    if (req.method === 'GET' && ['weekly', 'recap', 'reels', 'stories', 'articles'].includes(req.query.cron)) {
+    if (req.method === 'GET' && ['weekly', 'recap', 'reels', 'stories', 'articles', 'duo'].includes(req.query.cron)) {
       if (!process.env.CRON_SECRET || req.headers.authorization !== `Bearer ${process.env.CRON_SECRET}`) return res.status(401).json({ error: 'Non autorisé' });
       { const { data: sp } = await sb.from('app_tokens').select('value').eq('name', 'studio_pause').maybeSingle(); if (sp?.value === '1' || (sp?.value === 'stories' && req.query.cron !== 'stories')) return res.status(200).json({ paused: true, mode: sp.value }); }   // bouton « Tout arrêter » du Studio
       if (req.query.cron === 'weekly') { const posts = await weeklyPlan(); return res.status(200).json({ generated: posts.length }); }
+      if (req.query.cron === 'duo') return res.status(200).json(await duoWeek());
       if (req.query.cron === 'stories') return res.status(200).json(await newsStories());
       if (req.query.cron === 'articles') return res.status(200).json(await articlesCron());
       if (req.query.cron === 'recap') {
@@ -1102,64 +1176,9 @@ export default async function handler(req, res) {
       return res.status(200).json({ post: row });
     }
     if (b.action === 'duo-batch') {
-      const voices = await tutoVoices();
-      if (!voices.length) return res.status(400).json({ error: 'Voix ElevenLabs indisponible : vérifie la clé ElevenLabs dans Vercel.' });
-      const voice = voices.find(v => /vautrin|david/i.test(v.name)) || voices[0];
-      const n = Math.max(1, Math.min(3, parseInt(b.count, 10) || 3));
-      // Sujets déjà traités = Reels Duo non rejetés (un sujet rejeté, raté par exemple, peut être refait)
-      // (les « Duo décodé » ont le style 'dossier' : on repère tous les Duo par leur sujet)
-      const { data: done } = await sb.from('social_posts').select('title, video_script->duo_topic').or('video_script->>style.eq.duo,video_script->>duo_topic.like.decode-*').neq('status', 'rejected');
-      const usedKeys = (done || []).map(r => r.duo_topic).filter(Boolean);
-      const usedTitles = [...new Set([...DUO_DONE, ...usedKeys].map(k => (DUO_SUBJECTS.find(s => s.key === k) || {}).title || k)
-        .concat((done || []).map(r => String(r.title || '').split('·').pop().trim()).filter(Boolean)))];
-      // mode 'decode' = « Duo décodé » : un Dossier décodé repris en Duo (chiffres du dossier), sinon sujets du quotidien
-      // Plus assez de Dossiers décodés libres : l'IA en écrit de nouveaux (sujets jamais traités, chiffres revérifiés)
-      const subjects = b.mode === 'decode' ? pickDecodeSubjects(DOSSIERS, n, usedKeys) : pickDuoSubjects(n, usedKeys);
-      if (b.mode === 'decode' && subjects.length < n) subjects.push(...pickNewDecodeIdeas(n - subjects.length, usedKeys));
-      const takenTitles = [...new Set(Object.values(DOSSIERS).map(x => x.title).concat(usedTitles))];
-      const examples = ['interets-composes', 'livret', 'krach'].map(k => { const { caption, hashtags, ...x } = DOSSIERS[k]; return x; });
-      const first = await duoCount();
-      const made = await Promise.allSettled(subjects.map(async (s, i) => {
-        // Musique créée en même temps que le scénario ; si elle échoue, le rendu prend une musique de la bibliothèque
-        // Créations décalées (ElevenLabs limite les musiques simultanées), et une 2e tentative en cas de refus
-        const style = DUO_MUSIC[Math.floor(Math.random() * DUO_MUSIC.length)], wait = ms => new Promise(r => setTimeout(r, ms));
-        const music = wait(i * 6000).then(() => createMusic(style, 50, 'duo-' + s.key))
-          .catch(e => { console.warn('[duo] musique, 2e essai :', e.message); return wait(8000).then(() => createMusic(style, 50, 'duo-' + s.key)); })
-          .catch(e => { console.warn('[duo] musique :', e.message); return undefined; });
-        // Scénario refusé par le contrôle (prénoms manquants, trop court…) : une 2e tentative
-        let d, dossier = null;
-        for (let attempt = 0; !d; attempt++) {
-          try {
-            if (b.mode === 'decode') {
-              // Nouveau dossier écrit par l'IA, puis 2e lecture qui refait les calculs (gardé d'une tentative à l'autre une fois validé)
-              if (s.fresh && !dossier) {
-                const [rawD] = await askClaude(newDossierPrompt(s, takenTitles, examples), NEW_DOSSIER_SYSTEM, MODEL, { effort: 'high', maxTokens: 16000 });
-                const nd = cleanNewDossier(rawD);
-                const [v] = await askClaude(verifyPrompt(nd), VERIFY_SYSTEM, MODEL, { effort: 'high', maxTokens: 12000 });
-                if (!v || v.ok !== true) throw new Error('Chiffres du nouveau dossier refusés à la vérification' + (v && Array.isArray(v.erreurs) && v.erreurs[0] ? ' : ' + String(v.erreurs[0]).slice(0, 160) : ''));
-                dossier = nd;
-              }
-              // « Duo décodé » : le dossier réécrit avec {A} et {B}, rendu avec le décor d'enquête (Dossier.jsx)
-              const src = dossier || DOSSIERS[s.key.replace(/^decode-/, '')];
-              const [raw] = await askClaude(decodePrompt(s.key, src, duoToolFor(s.key)), DECODE_SYSTEM, MODEL, { effort: 'medium', maxTokens: 16000 });
-              d = cleanDecodeScript(raw, src);
-              if (dossier) d.newDossier = dossier;
-            } else { const [raw] = await askClaude(duoPrompt(s, usedTitles), DUO_SYSTEM); d = { ...cleanDuoScript(raw), num: 'IA' }; }
-          }
-          catch (e) { if (attempt) throw e; }
-        }
-        return dossierReel(d, { voice, pair: first + i, topic: s.key, music: await music });
-      }));
-      const posts = made.filter(r => r.status === 'fulfilled').map(r => r.value);
-      // Chaque Reel a son propre créneau (sinon ils se suivent à une minute d'écart, 24 h après leur création)
-      const when = await nextReelSlots(posts.length, posts.map(x => x.id));
-      for (let i = 0; i < posts.length; i++) {
-        const { error: se } = await sb.from('social_posts').update({ scheduled_at: when[i] }).eq('id', posts[i].id);
-        if (!se) posts[i].scheduled_at = when[i];
-      }
-      const errors = made.filter(r => r.status === 'rejected').map(r => r.reason && r.reason.message || String(r.reason));
-      if (!posts.length) return res.status(500).json({ error: errors[0] || 'Aucun Reel Duo créé' });
-      return res.status(200).json({ posts, errors });
+      const r = await duoBatch(b);
+      if (!r.posts.length) return res.status(500).json({ error: r.errors[0] || 'Aucun Reel Duo créé' });
+      return res.status(200).json(r);
     }
     if (b.action === 'reel-create' || b.action === 'reel-render') {
       if (!/^[0-9a-f-]{36}$/i.test(String(b.id))) return res.status(400).json({ error: 'Post invalide' });
