@@ -39,7 +39,7 @@ async function autoSchedule() {
     if (!p || p.status !== 'draft' || p.format === 'story' || !p.video_url) return;
     const soon = Date.now() + 15 * 60000;
     const at = p.scheduled_at && Date.parse(p.scheduled_at) > soon ? p.scheduled_at : new Date(soon).toISOString();
-    const { error } = await sb.from('social_posts').update({ status: 'approved', scheduled_at: at, video_script: { ...(p.video_script || {}), review: 'auto' } }).eq('id', ID).eq('status', 'draft');
+    const { error } = await sb.from('social_posts').update({ status: 'approved', format: 'reel', scheduled_at: at, video_script: { ...(p.video_script || {}), review: 'auto' } }).eq('id', ID).eq('status', 'draft');
     if (error) throw error;
     console.log('Programmé automatiquement pour', at);
   } catch (e) { console.warn('Programmation auto :', e.message); }
