@@ -170,6 +170,7 @@ Scène de fin (dernière) : { "visual": "end", "hud": "DÉCODÉ", "hudLabel": "D
 Les personnages s'écrivent TOUJOURS {A} et {B} avec les accolades, jamais de vrais prénoms, jamais « A » ou « B » seuls.
 Les prénoms ajoutés ensuite peuvent être masculins ou féminins : n'utilise JAMAIS il, elle, lui, celui-ci pour {A} ou {B} (répète le prénom), et aucun accord masculin/féminin les concernant.
 Pas de « chacun / chacune », « tous les deux / toutes les deux » : écris « {A} et {B} ».
+COHÉRENCE : {A} et {B} ont la MÊME situation de départ (même projet, même somme, même échéance) ; seul leur choix diffère. Le projet, l'argent et le choix de chacun restent les mêmes de la 1re à la dernière scène et dans "hook" : ne donne jamais à l'un le projet ou l'erreur de l'autre.
 Chaque scène apporte une idée nouvelle : ne répète jamais une phrase ou une idée d'une scène à l'autre.
 Dans "say", écris « Kapitaro » (jamais « kapitaro.fr », la voix le lirait mal), et la scène de fin ne contient qu'UNE phrase d'appel.
 Réponds uniquement par un tableau JSON contenant UN objet : [ { … } ].`;

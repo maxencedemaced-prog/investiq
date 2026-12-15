@@ -173,29 +173,25 @@ function nextSaturday() {
   return parisISO(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate(), 11, 30);
 }
 
-// Semaine type : un Reel par jour à 18 h 30 (styles alternés), un carrousel « à enregistrer » le mercredi midi,
-// le bilan des marchés le samedi matin (préparé le vendredi soir avec les vrais chiffres).
+// Semaine type : un carrousel « à enregistrer » le mercredi midi et le bilan des marchés le samedi matin
+// (préparé le vendredi soir avec les vrais chiffres). Les Reels sont tous des « Duo décodé » : voir duoDaily.
 const WEEK_PLAN = [
-  { dow: 1, h: 18, m: 30, kind: 'agenda', reel: 'motion' },
   { dow: 3, h: 12, m: 30, kind: 'pedago', formats: ['checklist', 'erreurs'] },
-  { dow: 3, h: 18, m: 30, kind: 'pedago', reel: 'motion', formats: ['chiffre', 'versus'] },
-  { dow: 5, h: 18, m: 30, kind: 'pedago', reel: 'motion' },
   { dow: 6, h: 11, m: 30, kind: 'recap' },
-  { dow: 0, h: 18, m: 30, kind: 'pedago', reel: 'real', angle: 'les projets de vie et la sérénité (épargner pour un projet, se sentir serein avec son argent)' },
 ];
-// Les autres jours (mardi, jeudi, samedi) : un « Duo décodé » à 18 h 30, créé par le passage « cron=duo » du dimanche
-// → un seul Reel par jour au total.
-const DUO_DAYS = [2, 4, 6];
-async function duoWeek() {
-  const t = parisParts(Date.now()), base = Date.UTC(t.y, t.m - 1, t.d), dow = new Date(base).getUTCDay();
-  const toMonday = ((8 - dow) % 7) || 7;
-  const slots = DUO_DAYS.map(d => { const dt = new Date(base + (toMonday + (d + 6) % 7) * 86400000); return parisISO(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate(), 18, 30); });
-  const times = slots.map(Date.parse);
-  const { data: taken } = await sb.from('social_posts').select('scheduled_at').neq('status', 'rejected').neq('format', 'story')
-    .gte('scheduled_at', new Date(Math.min(...times) - 3600000).toISOString()).lte('scheduled_at', new Date(Math.max(...times) + 3600000).toISOString());
-  const free = slots.filter(s => !(taken || []).some(p => Math.abs(Date.parse(p.scheduled_at) - Date.parse(s)) < 45 * 60000));
+// Un « Duo décodé » par jour à 18 h 30. Passage quotidien (cron=duo) : remplit les 3 prochains jours encore vides,
+// un seul Reel par passage (un lot dépasse la limite de 5 min), 3 passages par jour. Un Reel raté ou interrompu ne bloque pas son jour : il est remplacé au passage suivant.
+async function duoDaily() {
+  const slots = [1, 2, 3].map(k => { const { y, m, d } = parisParts(Date.now() + k * 86400000); return parisISO(y, m, d, 18, 30); });
+  const times = slots.map(s => Date.parse(s)), H6 = 6 * 3600000;
+  const { data, error } = await sb.from('social_posts').select('scheduled_at, video_script->>status').neq('status', 'rejected').eq('format', 'reel')
+    .gte('scheduled_at', new Date(times[0] - H6).toISOString()).lte('scheduled_at', new Date(times[2] + H6).toISOString());
+  if (error) throw error;
+  const taken = (data || []).filter(p => p.status && p.status !== 'error').map(p => Date.parse(p.scheduled_at));
+  const free = slots.filter((s, i) => !taken.some(t => Math.abs(t - times[i]) < H6)).slice(0, 1);
   if (!free.length) return { duo: 0, skipped: 'créneaux déjà pris' };
   const r = await duoBatch({ mode: 'decode', count: free.length }, free);
+  if (r.errors.length) console.warn('[duo] passage quotidien :', r.errors.join(' | '));
   return { duo: r.posts.length, errors: r.errors };
 }
 // Vidéo prévue : créée automatiquement par le passage « cron=reels » (duo de voix en style animé, voix principale en style réel)
@@ -722,7 +718,7 @@ async function duoBatch(b, slots) {
         }
         catch (e) { if (attempt) throw e; }
       }
-      return dossierReel(d, { voice, pair: first + i, topic: s.key, music: await music });
+      return dossierReel(d, { voice, pair: first + i, topic: s.key, music: await music, at: slots && slots[i] });
     }));
     const posts = made.filter(r => r.status === 'fulfilled').map(r => r.value);
     // Chaque Reel a son propre créneau (sinon ils se suivent à une minute d'écart, 24 h après leur création)
@@ -736,7 +732,7 @@ async function duoBatch(b, slots) {
 }
 
 // Reel à partir d'un scénario écrit (dossier à la main ou duo de l'IA) : brouillon, voix, puis rendu sur GitHub Actions
-async function dossierReel(d, { voice, pair = 0, music, topic }) {
+async function dossierReel(d, { voice, pair = 0, music, topic, at }) {
   let duo = null, title = d.title, caption = d.caption, beats = d.beats.map(x => ({ ...x }));
   if (d.style === 'duo' || d.duoDecode) ({ duo, title, caption, beats } = duoScript(d, pair));
   const subject = title.split('·').pop().trim().toLowerCase();
@@ -744,7 +740,7 @@ async function dossierReel(d, { voice, pair = 0, music, topic }) {
     kind: 'weekly', format: 'reel', status: 'draft',
     title: duo ? `${d.duoDecode ? 'Duo décodé' : 'Duo'} · ${duo.A.name} et ${duo.B.name} · ${subject}` : 'Dossier décodé · ' + title.charAt(0) + title.slice(1).toLowerCase(),
     slides: [{ t: 'text', kicker: 'DOSSIER ' + d.num, title, body: '' }], caption, hashtags: d.hashtags,
-    platforms: ['instagram', 'facebook'], scheduled_at: new Date(Date.now() + 86400000).toISOString(),
+    platforms: ['instagram', 'facebook'], scheduled_at: at || new Date(Date.now() + 86400000).toISOString(),
   }).select().single();
   if (error) throw error;
   const segments = await voiceOver({ beats, voices: [voice], sb, id: post.id, speed: d.speed || 1.05 });
@@ -810,7 +806,7 @@ export default async function handler(req, res) {
       if (!process.env.CRON_SECRET || req.headers.authorization !== `Bearer ${process.env.CRON_SECRET}`) return res.status(401).json({ error: 'Non autorisé' });
       { const { data: sp } = await sb.from('app_tokens').select('value').eq('name', 'studio_pause').maybeSingle(); if (sp?.value === '1' || (sp?.value === 'stories' && req.query.cron !== 'stories')) return res.status(200).json({ paused: true, mode: sp.value }); }   // bouton « Tout arrêter » du Studio
       if (req.query.cron === 'weekly') { const posts = await weeklyPlan(); return res.status(200).json({ generated: posts.length }); }
-      if (req.query.cron === 'duo') return res.status(200).json(await duoWeek());
+      if (req.query.cron === 'duo') return res.status(200).json(await duoDaily());
       if (req.query.cron === 'stories') return res.status(200).json(await newsStories());
       if (req.query.cron === 'articles') return res.status(200).json(await articlesCron());
       if (req.query.cron === 'recap') {

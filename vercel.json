@@ -53,7 +53,7 @@
     },
     {
       "path": "/api/social?cron=duo",
-      "schedule": "30 16 * * 0"
+      "schedule": "30 7,10,13 * * *"
     },
     {
       "path": "/api/social-publish",
