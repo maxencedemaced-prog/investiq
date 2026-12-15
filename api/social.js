@@ -180,15 +180,15 @@ const WEEK_PLAN = [
   { dow: 6, h: 11, m: 30, kind: 'recap' },
 ];
 // Un « Duo décodé » par jour à 18 h 30. Passage quotidien (cron=duo) : remplit les 3 prochains jours encore vides,
-// 2 Reels au plus par passage. Un Reel raté (rendu en erreur) ne bloque pas son jour : il est remplacé au passage suivant.
+// un seul Reel par passage (un lot dépasse la limite de 5 min), 3 passages par jour. Un Reel raté ou interrompu ne bloque pas son jour : il est remplacé au passage suivant.
 async function duoDaily() {
   const slots = [1, 2, 3].map(k => { const { y, m, d } = parisParts(Date.now() + k * 86400000); return parisISO(y, m, d, 18, 30); });
   const times = slots.map(s => Date.parse(s)), H6 = 6 * 3600000;
   const { data, error } = await sb.from('social_posts').select('scheduled_at, video_script->>status').neq('status', 'rejected').eq('format', 'reel')
     .gte('scheduled_at', new Date(times[0] - H6).toISOString()).lte('scheduled_at', new Date(times[2] + H6).toISOString());
   if (error) throw error;
-  const taken = (data || []).filter(p => p.status !== 'error').map(p => Date.parse(p.scheduled_at));
-  const free = slots.filter((s, i) => !taken.some(t => Math.abs(t - times[i]) < H6)).slice(0, 2);
+  const taken = (data || []).filter(p => p.status && p.status !== 'error').map(p => Date.parse(p.scheduled_at));
+  const free = slots.filter((s, i) => !taken.some(t => Math.abs(t - times[i]) < H6)).slice(0, 1);
   if (!free.length) return { duo: 0, skipped: 'créneaux déjà pris' };
   const r = await duoBatch({ mode: 'decode', count: free.length }, free);
   if (r.errors.length) console.warn('[duo] passage quotidien :', r.errors.join(' | '));
@@ -718,7 +718,7 @@ async function duoBatch(b, slots) {
         }
         catch (e) { if (attempt) throw e; }
       }
-      return dossierReel(d, { voice, pair: first + i, topic: s.key, music: await music });
+      return dossierReel(d, { voice, pair: first + i, topic: s.key, music: await music, at: slots && slots[i] });
     }));
     const posts = made.filter(r => r.status === 'fulfilled').map(r => r.value);
     // Chaque Reel a son propre créneau (sinon ils se suivent à une minute d'écart, 24 h après leur création)
@@ -732,7 +732,7 @@ async function duoBatch(b, slots) {
 }
 
 // Reel à partir d'un scénario écrit (dossier à la main ou duo de l'IA) : brouillon, voix, puis rendu sur GitHub Actions
-async function dossierReel(d, { voice, pair = 0, music, topic }) {
+async function dossierReel(d, { voice, pair = 0, music, topic, at }) {
   let duo = null, title = d.title, caption = d.caption, beats = d.beats.map(x => ({ ...x }));
   if (d.style === 'duo' || d.duoDecode) ({ duo, title, caption, beats } = duoScript(d, pair));
   const subject = title.split('·').pop().trim().toLowerCase();
@@ -740,7 +740,7 @@ async function dossierReel(d, { voice, pair = 0, music, topic }) {
     kind: 'weekly', format: 'reel', status: 'draft',
     title: duo ? `${d.duoDecode ? 'Duo décodé' : 'Duo'} · ${duo.A.name} et ${duo.B.name} · ${subject}` : 'Dossier décodé · ' + title.charAt(0) + title.slice(1).toLowerCase(),
     slides: [{ t: 'text', kicker: 'DOSSIER ' + d.num, title, body: '' }], caption, hashtags: d.hashtags,
-    platforms: ['instagram', 'facebook'], scheduled_at: new Date(Date.now() + 86400000).toISOString(),
+    platforms: ['instagram', 'facebook'], scheduled_at: at || new Date(Date.now() + 86400000).toISOString(),
   }).select().single();
   if (error) throw error;
   const segments = await voiceOver({ beats, voices: [voice], sb, id: post.id, speed: d.speed || 1.05 });
